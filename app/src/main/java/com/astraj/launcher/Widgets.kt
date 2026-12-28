@@ -1,10 +1,7 @@
 package com.astraj.launcher
 
-import android.annotation.SuppressLint
+import android.graphics.BitmapFactory
 import android.view.KeyEvent
-import android.webkit.WebSettings
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -12,6 +9,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -26,22 +24,87 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.floor
+import kotlin.math.ln
+import kotlin.math.pow
+import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.tan
 
-@SuppressLint("SetJavaScriptEnabled")
+private object MapTileCache {
+    val tiles = ConcurrentHashMap<String, ImageBitmap>()
+    val inFlight = ConcurrentHashMap.newKeySet<String>()
+
+    fun key(night: Boolean, z: Int, x: Int, y: Int): String =
+        "${if (night) "d" else "l"}_${z}_${x}_${y}"
+
+    fun downloadTile(night: Boolean, z: Int, x: Int, y: Int): ImageBitmap? {
+        val sub = listOf("a", "b", "c", "d")[(x + y) and 3]
+        val urls = if (night) {
+            listOf(
+                "https://$sub.basemaps.cartocdn.com/dark_all/$z/$x/$y.png",
+                "https://tile.openstreetmap.org/$z/$x/$y.png"
+            )
+        } else {
+            listOf(
+                "https://$sub.basemaps.cartocdn.com/rastertiles/voyager/$z/$x/$y.png",
+                "https://tile.openstreetmap.org/$z/$x/$y.png"
+            )
+        }
+
+        for (urlStr in urls) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 7000
+                    readTimeout = 7000
+                    instanceFollowRedirects = true
+                    setRequestProperty("User-Agent", "AstraJLauncher/1.0 (Android; Mersin)")
+                    setRequestProperty("Accept", "image/png,image/*")
+                }
+                if (conn.responseCode in 200..299) {
+                    val bmp = conn.inputStream.use { BitmapFactory.decodeStream(it) }
+                    if (bmp != null) {
+                        if (tiles.size > 140) tiles.clear()
+                        return bmp.asImageBitmap()
+                    }
+                }
+            } catch (_: Exception) {
+                // Yedek sunucuyu dene
+            } finally {
+                conn?.disconnect()
+            }
+        }
+        return null
+    }
+}
+
 @Composable
 fun MapWidgetContent(
     theme: LauncherTheme,
@@ -50,68 +113,114 @@ fun MapWidgetContent(
     speedKmh: Int
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val tilePx = with(LocalDensity.current) { 210.dp.toPx() }
+
     var nightMap by remember { mutableStateOf(true) }
+    var zoom by remember { mutableStateOf(14) }
+    var panX by remember { mutableStateOf(0f) }
+    var panY by remember { mutableStateOf(0f) }
+    var tileVersion by remember { mutableStateOf(0) }
 
-    val mapHtml = remember(nightMap) {
-        val tileUrl = if (nightMap) {
-            "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png"
-        } else {
-            "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png"
-        }
-        """
-        <!DOCTYPE html>
-        <html>
-        <head>
-          <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-          <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-          <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-          <style>
-            html, body, #map { margin:0; padding:0; width:100%; height:100%; background:#0b1017; overflow:hidden; }
-            .leaflet-control-attribution { display:none !important; }
-          </style>
-        </head>
-        <body>
-          <div id="map"></div>
-          <script>
-            var map = L.map('map', { zoomControl: false }).setView([36.8000, 34.6333], 14);
-            L.tileLayer('$tileUrl', { maxZoom: 19 }).addTo(map);
-            var marker = L.circleMarker([36.8000, 34.6333], {
-              radius: 8, fillColor: '#3b82f6', color: '#ffffff', weight: 2.5, fillOpacity: 1
-            }).addTo(map);
-            window.updateCarPos = function(lt, ln) {
-              marker.setLatLng([lt, ln]);
-              map.panTo([lt, ln], { animate: true, duration: 0.6 });
-            };
-          </script>
-        </body>
-        </html>
-        """.trimIndent()
-    }
+    val safeLat = lat.coerceIn(-85.0, 85.0)
+    val n = 2.0.pow(zoom)
+    val nInt = 1 shl zoom
+    val centerTileX = (lon + 180.0) / 360.0 * n
+    val latRad = safeLat * PI / 180.0
+    val centerTileY = (1.0 - ln(tan(latRad) + 1.0 / cos(latRad)) / PI) / 2.0 * n
 
-    var loadedNightMode by remember { mutableStateOf<Boolean?>(null) }
+    val effTileX = centerTileX - (panX / tilePx)
+    val effTileY = centerTileY - (panY / tilePx)
+    val baseX = floor(effTileX).toInt()
+    val baseY = floor(effTileY).toInt()
 
-    Box(modifier = Modifier.fillMaxSize()) {
-        AndroidView(
-            modifier = Modifier.fillMaxSize(),
-            factory = { ctx ->
-                WebView(ctx).apply {
-                    settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = true
-                    settings.cacheMode = WebSettings.LOAD_DEFAULT
-                    webViewClient = WebViewClient()
-                    loadDataWithBaseURL("https://localhost/", mapHtml, "text/html", "UTF-8", null)
-                    loadedNightMode = nightMap
-                }
-            },
-            update = { webView ->
-                if (loadedNightMode != nightMap) {
-                    webView.loadDataWithBaseURL("https://localhost/", mapHtml, "text/html", "UTF-8", null)
-                    loadedNightMode = nightMap
-                } else {
-                    webView.evaluateJavascript("if(window.updateCarPos){window.updateCarPos($lat,$lon);}", null)
+    // Gorunur harita karolarini arka planda indir
+    LaunchedEffect(nightMap, zoom, baseX, baseY) {
+        for (dx in -2..2) {
+            for (dy in -2..2) {
+                val tx = ((baseX + dx) % nInt + nInt) % nInt
+                val ty = baseY + dy
+                if (ty < 0 || ty >= nInt) continue
+                val k = MapTileCache.key(nightMap, zoom, tx, ty)
+                if (!MapTileCache.tiles.containsKey(k) && MapTileCache.inFlight.add(k)) {
+                    scope.launch(Dispatchers.IO) {
+                        try {
+                            val img = MapTileCache.downloadTile(nightMap, zoom, tx, ty)
+                            if (img != null) {
+                                MapTileCache.tiles[k] = img
+                                withContext(Dispatchers.Main) {
+                                    tileVersion++
+                                }
+                            }
+                        } finally {
+                            MapTileCache.inFlight.remove(k)
+                        }
+                    }
                 }
             }
-        )
+        }
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .clipToBounds()
+            .background(if (nightMap) Color(0xFF0B1017) else Color(0xFFE5E7EB))
+            .pointerInput(Unit) {
+                detectDragGestures { change, dragAmount ->
+                    change.consume()
+                    panX += dragAmount.x
+                    panY += dragAmount.y
+                }
+            }
+    ) {
+        // Yerel (WebView'siz) Harita Kanvasi
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            // tileVersion degistiginde yeniden cizimi tetikle
+            @Suppress("UNUSED_VARIABLE")
+            val redrawTrigger = tileVersion
+
+            val tileSizeInt = tilePx.roundToInt() + 1
+            val halfW = size.width / 2f
+            val halfH = size.height / 2f
+
+            for (dx in -2..2) {
+                for (dy in -2..2) {
+                    val rawX = baseX + dx
+                    val ty = baseY + dy
+                    if (ty < 0 || ty >= nInt) continue
+                    val tx = ((rawX % nInt) + nInt) % nInt
+
+                    val screenX = (halfW + (rawX - effTileX) * tilePx).roundToInt()
+                    val screenY = (halfH + (ty - effTileY) * tilePx).roundToInt()
+                    if (screenX > size.width || screenX + tileSizeInt < 0) continue
+                    if (screenY > size.height || screenY + tileSizeInt < 0) continue
+
+                    val k = MapTileCache.key(nightMap, zoom, tx, ty)
+                    val img = MapTileCache.tiles[k]
+                    if (img != null) {
+                        drawImage(
+                            image = img,
+                            dstOffset = IntOffset(screenX, screenY),
+                            dstSize = IntSize(tileSizeInt, tileSizeInt)
+                        )
+                    } else {
+                        drawRect(
+                            color = if (nightMap) Color(0xFF111824) else Color(0xFFD1D5DB),
+                            topLeft = Offset(screenX.toFloat(), screenY.toFloat()),
+                            size = Size(tileSizeInt.toFloat(), tileSizeInt.toFloat()),
+                            style = Stroke(width = 1f)
+                        )
+                    }
+                }
+            }
+
+            // Arac GPS konum isareti
+            val carPos = Offset(halfW + panX, halfH + panY)
+            drawCircle(color = theme.accent.copy(alpha = 0.28f), radius = 26f, center = carPos)
+            drawCircle(color = Color.White, radius = 12f, center = carPos)
+            drawCircle(color = theme.accent, radius = 8f, center = carPos)
+        }
 
         // Ust bar: Baslik + Gece/Gunduz + Tam ekran Google Haritalar
         Row(
@@ -155,6 +264,35 @@ fun MapWidgetContent(
                         )
                     }
                 )
+            }
+        }
+
+        // Sag orta: Yakinlastir / Uzaklastir / Konuma Odaklan butonlari
+        Column(
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SmallChipButton(text = "+", theme = theme, onClick = {
+                if (zoom < 18) {
+                    zoom++
+                    panX *= 2f
+                    panY *= 2f
+                }
+            })
+            SmallChipButton(text = "−", theme = theme, onClick = {
+                if (zoom > 10) {
+                    zoom--
+                    panX /= 2f
+                    panY /= 2f
+                }
+            })
+            if (panX != 0f || panY != 0f) {
+                SmallChipButton(text = "◎", theme = theme, highlight = true, onClick = {
+                    panX = 0f
+                    panY = 0f
+                })
             }
         }
 
